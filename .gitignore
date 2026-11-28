@@ -1,0 +1,29 @@
+# secrets
+.env
+
+# data and outputs (large / licensed)
+data/raw/*
+data/processed/
+outputs/*
+*.parquet
+*.dbn
+*.dbn.zst
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# os / editors
+.DS_Store
+.idea/
+.vscode/
+
+# keep folder placeholders
+!data/raw/.gitkeep
+!outputs/.gitkeep

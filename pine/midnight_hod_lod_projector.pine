@@ -1,0 +1,403 @@
+//@version=6
+indicator("Midnight HOD/LOD Projector [NY]", shorttitle = "MN HOD/LOD", overlay = true, max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// =====================================================================================
+// HOW IT WORKS
+// A background engine runs on 2H bars (as much history as TradingView provides) and,
+// for every past day, records how much FURTHER price went beyond the high/low already
+// made at each 2-hour mark after 00:00 NY (as a multiple of the prior session's ATR).
+//
+// On your chart, at every bar:
+//   HOD target = high so far + typical remaining extension for this time of day
+//   LOD target = low so far  - typical remaining extension for this time of day
+// A fixed-height box (default 50 pts) is drawn around each target. The moment price
+// makes a new high/low the target moves with it, and every 2 hours the extension is
+// re-read for the new time of day. There is one HOD box and one LOD box per day,
+// spanning 00:00 to 18:00 NY (next CME session open), moved in place as levels update.
+// Past days keep the last levels shown before the window closed.
+// Built for 24h markets (NQ, ES). Use an intraday chart at or below the engine timeframe.
+// =====================================================================================
+
+string TZ       = "America/New_York"
+int    SLOTS    = 12
+int    STRIDE   = 4
+int    META     = 48
+int    OUT_SIZE = 56
+
+// ---------- Inputs
+string G1 = "Model"
+int    endHour   = input.int(17, "Day window ends at (NY hour)", minval = 1, maxval = 24, group = G1, tooltip = "HOD/LOD is measured from 00:00 NY until this hour. 17 = CME close, 16 = NY cash close.")
+float  boxPts    = input.float(50, "Box height (points)", minval = 1, group = G1)
+float  pMid      = input.float(50, "Target percentile", minval = 1, maxval = 99, group = G1, tooltip = "50 = median remaining extension.")
+string normMode  = input.string("ATR", "Normalize moves by", options = ["ATR", "Percent"], group = G1)
+int    atrLen    = input.int(14, "ATR length (sessions)", minval = 1, group = G1)
+bool   useDow    = input.bool(true, "Condition on weekday", group = G1)
+bool   useReg    = input.bool(true, "Condition on volatility regime", group = G1, tooltip = "Regime = ATR(5)/ATR(50) of completed sessions: < 0.85 compressed, > 1.15 expanded, else normal.")
+int    minN      = input.int(60, "Min samples per bucket", minval = 5, group = G1)
+int    startYear = input.int(2002, "Use days from year", minval = 1970, group = G1)
+string ltf       = input.string("120", "Engine timeframe", options = ["120", "60"], group = G1, tooltip = "120 (2H) reaches about twice as far back as 60 (1H).")
+int    projDays  = input.int(30, "Days to project on chart", minval = 1, maxval = 120, group = G1)
+
+string G2       = "Display"
+color  cUp      = input.color(#00e676, "HOD box", group = G2)
+color  cDn      = input.color(#ff5252, "LOD box", group = G2)
+string G3        = "Midnight open"
+bool   showOpen  = input.bool(true, "Show midnight open", group = G3)
+color  cOpen     = input.color(#ffffff, "Color", group = G3)
+string openStyle = input.string("Solid", "Line style", options = ["Solid", "Dashed", "Dotted"], group = G3)
+int    openWidth = input.int(2, "Line width", minval = 1, maxval = 5, group = G3)
+bool   openLabel = input.bool(true, "Show price label", group = G3)
+bool   showTbl  = input.bool(true, "Show stats table", group = G2)
+string tblPos   = input.string("Top right", "Table position", options = ["Top right", "Bottom right", "Top left", "Bottom left"], group = G2)
+
+float half = boxPts / 2.0
+
+// ---------- Helpers
+f_reg(float r) => na(r) ? 1 : r < 0.85 ? 0 : r > 1.15 ? 2 : 1
+
+f_regName(int r) => r == 0 ? "Compressed" : r == 2 ? "Expanded" : "Normal"
+
+f_dowName(int d) =>
+    switch d
+        dayofweek.sunday    => "Sun"
+        dayofweek.monday    => "Mon"
+        dayofweek.tuesday   => "Tue"
+        dayofweek.wednesday => "Wed"
+        dayofweek.thursday  => "Thu"
+        dayofweek.friday    => "Fri"
+        => "Sat"
+
+f_basisName(float c) =>
+    switch int(c)
+        1 => "Weekday + regime"
+        2 => "Weekday"
+        3 => "Regime"
+        4 => "Regime (fallback)"
+        5 => "All days (fallback)"
+        => "All days"
+
+f_norm(float x, float anchor, float atr) => normMode == "ATR" ? x / atr : x / anchor
+
+f_pts(float v, float anchor, float atr) => normMode == "ATR" ? v * atr : v * anchor
+
+f_q(float[] s, float p) =>
+    int c = s.size()
+    float r = na
+    if c == 1
+        r := s.get(0)
+    else if c > 1
+        float pos = p / 100.0 * (c - 1)
+        int   a   = math.floor(pos)
+        int   b   = math.min(a + 1, c - 1)
+        r := s.get(a) + (s.get(b) - s.get(a)) * (pos - a)
+    r
+
+f_idx(int[] dows, int[] regs, bool fDow, bool fReg, int wDow, int wReg) =>
+    idx = array.new_int()
+    int sz = dows.size()
+    if sz > 0
+        for i = 0 to sz - 1
+            if (not fDow or dows.get(i) == wDow) and (not fReg or regs.get(i) == wReg)
+                idx.push(i)
+    idx
+
+// Per slot: [0] HOD remaining ext (target pct), [1] LOD remaining ext,
+// [2] % of days with <= half-box HOD extension left, [3] same for LOD.
+// META+0 n, +1 HOD-first %, +2 basis, +3 total days, +4 first date, +5 ATR, +6 regime, +7 weekday
+f_stats(float[] eU, float[] eD, int[] eDow, int[] eReg, bool[] eHf, int[] eT, int wDow, int wReg, float m0, float atr) =>
+    idx = f_idx(eDow, eReg, useDow, useReg, wDow, wReg)
+    float code = useDow and useReg ? 1 : useDow ? 2 : useReg ? 3 : 0
+    if idx.size() < minN and useDow and useReg
+        idx  := f_idx(eDow, eReg, false, true, wDow, wReg)
+        code := 4
+    if idx.size() < minN and (useDow or useReg)
+        idx  := f_idx(eDow, eReg, false, false, wDow, wReg)
+        code := 5
+    out = array.new_float(OUT_SIZE, na)
+    int cnt = idx.size()
+    if cnt > 0
+        tU = array.new_float(cnt, 0.0)
+        tD = array.new_float(cnt, 0.0)
+        for s = 0 to SLOTS - 1
+            int inU = 0
+            int inD = 0
+            for m = 0 to cnt - 1
+                int   d = idx.get(m)
+                float u = eU.get(d * SLOTS + s)
+                float v = eD.get(d * SLOTS + s)
+                tU.set(m, u)
+                tD.set(m, v)
+                inU += f_pts(u, m0, atr) <= half ? 1 : 0
+                inD += f_pts(v, m0, atr) <= half ? 1 : 0
+            tU.sort()
+            tD.sort()
+            out.set(s * STRIDE + 0, f_q(tU, pMid))
+            out.set(s * STRIDE + 1, f_q(tD, pMid))
+            out.set(s * STRIDE + 2, 100.0 * inU / cnt)
+            out.set(s * STRIDE + 3, 100.0 * inD / cnt)
+        int hf = 0
+        for d in idx
+            hf += eHf.get(d) ? 1 : 0
+        out.set(META + 1, 100.0 * hf / cnt)
+    out.set(META + 0, cnt)
+    out.set(META + 2, code)
+    out.set(META + 3, eDow.size())
+    out.set(META + 4, eT.size() > 0 ? eT.first() : na)
+    out
+
+// ---------- Background engine (runs on the engine timeframe)
+f_engine() =>
+    var eU   = array.new_float()
+    var eD   = array.new_float()
+    var eDow = array.new_int()
+    var eReg = array.new_int()
+    var eHf  = array.new_bool()
+    var eT   = array.new_int()
+    // session ATR (18:00 -> 17:00 NY)
+    var float sesH    = na
+    var float sesL    = na
+    var float lastC   = na
+    var float prevC   = na
+    var float atrL    = na
+    var float atrS    = na
+    var float atrLong = na
+    // midnight-anchored day
+    var bool  dOn   = false
+    var float m0    = na
+    var float rh    = na
+    var float rl    = na
+    var int   t0    = 0
+    var int   ht    = 0
+    var int   lt    = 0
+    var int   lastS = 0
+    var int   dReg  = 1
+    var float dAtr  = na
+    var snapU = array.new_float(SLOTS, 0.0)
+    var snapD = array.new_float(SLOTS, 0.0)
+    var out   = array.new_float()
+
+    int  h      = hour(time, TZ)
+    bool newSes = na(time[1]) or h == 18 or time - time[1] > 3 * 3600000
+    if newSes
+        if not na(sesH)
+            float tr = na(prevC) ? sesH - sesL : math.max(sesH, prevC) - math.min(sesL, prevC)
+            atrL    := na(atrL) ? tr : atrL + (tr - atrL) / atrLen
+            atrS    := na(atrS) ? tr : atrS + (tr - atrS) / 5
+            atrLong := na(atrLong) ? tr : atrLong + (tr - atrLong) / 50
+            prevC   := lastC
+        sesH := high
+        sesL := low
+    else
+        sesH := math.max(sesH, high)
+        sesL := math.min(sesL, low)
+    lastC := close
+
+    // finish the running day
+    if dOn and (h >= endHour or dayofmonth(time, TZ) != dayofmonth(t0, TZ))
+        if lastS < SLOTS - 1
+            for k = lastS + 1 to SLOTS - 1
+                snapU.set(k, rh - m0)
+                snapD.set(k, m0 - rl)
+        if year(t0, TZ) >= startYear and not na(dAtr) and dAtr > 0
+            for k = 0 to SLOTS - 1
+                eU.push(f_norm(rh - m0 - snapU.get(k), m0, dAtr))
+                eD.push(f_norm(m0 - rl - snapD.get(k), m0, dAtr))
+            eDow.push(dayofweek(t0, TZ))
+            eReg.push(dReg)
+            eHf.push(ht < lt)
+            eT.push(t0)
+        dOn := false
+
+    // new midnight: project from prior days only
+    if h == 0 and minute(time, TZ) == 0
+        dOn   := true
+        m0    := open
+        rh    := open
+        rl    := open
+        t0    := time
+        ht    := time
+        lt    := time
+        lastS := 0
+        snapU.set(0, 0.0)
+        snapD.set(0, 0.0)
+        dAtr  := atrL
+        dReg  := f_reg(atrS / atrLong)
+        out   := array.new_float()
+        if time >= timenow - projDays * 86400000 and not na(dAtr)
+            out := f_stats(eU, eD, eDow, eReg, eHf, eT, dayofweek(time, TZ), dReg, m0, dAtr)
+            out.set(META + 5, dAtr)
+            out.set(META + 6, dReg)
+            out.set(META + 7, dayofweek(time, TZ))
+
+    // accumulate the day
+    if dOn
+        int s = math.min(math.floor(h / 2), SLOTS - 1)
+        if s > lastS
+            for k = lastS + 1 to s
+                snapU.set(k, rh - m0)
+                snapD.set(k, m0 - rl)
+            lastS := s
+        if high > rh
+            rh := high
+            ht := time
+        if low < rl
+            rl := low
+            lt := time
+    out
+
+float[] st = request.security(syminfo.tickerid, ltf, f_engine(), lookahead = barmerge.lookahead_on)
+
+// =====================================================================================
+// CHART: anchor at midnight, move the boxes live
+// =====================================================================================
+bool isIntra = timeframe.isintraday and timeframe.in_seconds() <= timeframe.in_seconds(ltf)
+int  nyH     = hour(time, TZ)
+bool newDay  = not na(time[1]) and dayofmonth(time, TZ) != dayofmonth(time[1], TZ)
+bool isMid   = isIntra and nyH == 0 and newDay
+
+var float[] ds      = array.new_float()
+var bool    dsOk    = false
+var bool    active  = false
+var float   mo      = na
+var float   runH    = na
+var float   runL    = na
+var int     dayT    = 0
+var int     dayD    = 0
+var int     dayEnd  = 0
+var int     boxEnd  = 0
+var float   dayAtr  = na
+var int     curSlot = 0
+var float   uC      = na
+var float   dC      = na
+var float   mU      = na
+var float   mD      = na
+var box     uBox    = na
+var box     dBox    = na
+var line    uLine   = na
+var line    dLine   = na
+var int     btN     = 0
+var int     reachU  = 0
+var int     reachD  = 0
+var int     insideU = 0
+var int     insideD = 0
+
+// 1) close out the day and score the midnight forecast
+if isIntra and active and (isMid or nyH >= endHour or dayofmonth(time, TZ) != dayD)
+    if dsOk
+        btN     += 1
+        reachU  += runH >= mU - half ? 1 : 0
+        reachD  += runL <= mD + half ? 1 : 0
+        insideU += math.abs(runH - mU) <= half ? 1 : 0
+        insideD += math.abs(runL - mD) <= half ? 1 : 0
+    active := false
+
+// 2) new midnight
+if isMid
+    active := true
+    mo     := open
+    runH   := open
+    runL   := open
+    dayT   := time
+    dayD   := dayofmonth(time, TZ)
+    dayEnd := time + endHour * 3600000
+    boxEnd := time + 18 * 3600000
+    ds     := st
+    dsOk   := st.size() >= OUT_SIZE and st.get(META) >= 5 and not na(st.get(0)) and not na(st.get(META + 5))
+    uBox   := na
+    dBox   := na
+    uLine  := na
+    dLine  := na
+    if showOpen
+        string lsty = openStyle == "Dashed" ? line.style_dashed : openStyle == "Dotted" ? line.style_dotted : line.style_solid
+        line.new(dayT, mo, boxEnd, mo, xloc = xloc.bar_time, color = cOpen, style = lsty, width = openWidth)
+        if openLabel
+            label.new(boxEnd, mo, "Midnight Open  " + str.tostring(mo, format.mintick), xloc = xloc.bar_time, style = label.style_label_left, color = color.new(color.black, 100), textcolor = cOpen, size = size.small)
+    if dsOk
+        dayAtr := st.get(META + 5)
+        mU := mo + f_pts(st.get(0), mo, dayAtr)
+        mD := mo - f_pts(st.get(1), mo, dayAtr)
+        alert(str.format("{0} midnight forecast | HOD {1} | LOD {2}", syminfo.ticker, str.tostring(mU, format.mintick), str.tostring(mD, format.mintick)), alert.freq_once_per_bar)
+
+// 3) live update on every bar of the window
+if isIntra and active
+    int slot = math.min(math.floor(nyH / 2), SLOTS - 1)
+    curSlot := slot
+    runH := math.max(runH, high)
+    runL := math.min(runL, low)
+    if dsOk and not na(ds.get(slot * STRIDE))
+        uC := runH + f_pts(ds.get(slot * STRIDE), mo, dayAtr)
+        dC := runL - f_pts(ds.get(slot * STRIDE + 1), mo, dayAtr)
+        float uBot = math.max(uC - half, runH)
+        float dTop = math.min(dC + half, runL)
+        // One box per side per day: created once, then moved in place
+        if na(uBox)
+            uBox  := box.new(dayT, uC + half, boxEnd, uBot, xloc = xloc.bar_time, border_color = color.new(cUp, 40), border_style = line.style_dashed, bgcolor = color.new(cUp, 85))
+            uLine := line.new(dayT, uC, boxEnd, uC, xloc = xloc.bar_time, color = cUp, style = line.style_dashed, width = 2)
+            dBox  := box.new(dayT, dTop, boxEnd, dC - half, xloc = xloc.bar_time, border_color = color.new(cDn, 40), border_style = line.style_dashed, bgcolor = color.new(cDn, 85))
+            dLine := line.new(dayT, dC, boxEnd, dC, xloc = xloc.bar_time, color = cDn, style = line.style_dashed, width = 2)
+        else
+            box.set_top(uBox, uC + half)
+            box.set_bottom(uBox, uBot)
+            line.set_y1(uLine, uC)
+            line.set_y2(uLine, uC)
+            box.set_top(dBox, dTop)
+            box.set_bottom(dBox, dC - half)
+            line.set_y1(dLine, dC)
+            line.set_y2(dLine, dC)
+
+// Midnight open marker on the price scale
+plot(isIntra and showOpen and not na(mo) ? mo : na, "Midnight open", cOpen, display = display.price_scale)
+
+// Alerts
+bool crossOpen = ta.cross(close, mo)
+alertcondition(isIntra and not isMid and not na(mo) and crossOpen,"Price crossed midnight open", "{{ticker}} crossed the midnight open")
+bool live = isIntra and active and dsOk and not isMid
+alertcondition(isMid and dsOk, "Midnight forecast posted", "{{ticker}}: midnight HOD/LOD forecast posted")
+alertcondition(live and high >= uC - half and high[1] < uC[1] - half, "Price reached HOD box", "{{ticker}} reached the projected HOD box")
+alertcondition(live and low <= dC + half and low[1] > dC[1] + half, "Price reached LOD box", "{{ticker}} reached the projected LOD box")
+
+// =====================================================================================
+// TABLE
+// =====================================================================================
+f_pos(string s) =>
+    switch s
+        "Top left"     => position.top_left
+        "Bottom left"  => position.bottom_left
+        "Bottom right" => position.bottom_right
+        => position.top_right
+
+var table tb = table.new(f_pos(tblPos), 2, 15, bgcolor = color.new(#131722, 10), border_color = color.new(color.gray, 70), border_width = 1, frame_color = color.new(color.gray, 50), frame_width = 1)
+
+f_row(int r, string k, string v, color tc = color.white) =>
+    table.cell(tb, 0, r, k, text_color = color.silver, text_size = size.small, text_halign = text.align_left)
+    table.cell(tb, 1, r, v, text_color = tc, text_size = size.small, text_halign = text.align_left)
+
+f_px(float v) => na(v) ? "—" : str.tostring(v, format.mintick)
+
+f_pc(float v) => na(v) ? "—" : str.tostring(v, "#") + "%"
+
+if showTbl and barstate.islast
+    table.clear(tb, 0, 0, 1, 14)
+    table.cell(tb, 0, 0, "Midnight HOD/LOD Projector", text_color = color.white, text_size = size.small, text_halign = text.align_left)
+    table.merge_cells(tb, 0, 0, 1, 0)
+    if not isIntra
+        f_row(1, "Chart", "Use an intraday chart at or below " + ltf + " minutes", color.orange)
+    else if not dsOk
+        f_row(1, "Status", "Waiting for a midnight with enough history", color.orange)
+    else
+        f_row(1, "Session", f_dowName(dayofweek(dayT, TZ)) + " " + str.format_time(dayT, "yyyy-MM-dd", TZ) + (active ? "  live, " + str.tostring(curSlot * 2) + ":00 checkpoint" : "  (window closed)"))
+        f_row(2, "Regime", f_regName(int(ds.get(META + 6))) + "   ATR " + f_px(dayAtr))
+        f_row(3, "Basis", f_basisName(ds.get(META + 2)) + "  (n=" + str.tostring(ds.get(META + 0), "#") + ")")
+        f_row(4, "History", str.tostring(ds.get(META + 3), "#") + " days since " + str.format_time(int(ds.get(META + 4)), "yyyy-MM-dd", TZ))
+        f_row(5, "HOD target", f_px(uC) + "   (box ±" + str.tostring(half) + ")", cUp)
+        f_row(6, "LOD target", f_px(dC) + "   (box ±" + str.tostring(half) + ")", cDn)
+        f_row(7, "Likely already in", "HOD " + f_pc(ds.get(curSlot * STRIDE + 2)) + "   LOD " + f_pc(ds.get(curSlot * STRIDE + 3)) + "   (≤" + str.tostring(half) + " pts left)")
+        f_row(8, "Midnight open", f_px(mo), cOpen)
+        f_row(9, "Midnight forecast", "HOD " + f_px(mU) + "   LOD " + f_px(mD))
+        f_row(10, "High / low so far", f_px(runH) + " / " + f_px(runL))
+        f_row(11, "HOD before LOD", f_pc(ds.get(META + 1)) + " of similar days")
+        if btN > 0
+            f_row(12, "Midnight box reached", "HOD " + f_pc(100.0 * reachU / btN) + "   LOD " + f_pc(100.0 * reachD / btN) + "   (" + str.tostring(btN) + "d)")
+            f_row(13, "Final HOD/LOD in box", "HOD " + f_pc(100.0 * insideU / btN) + "   LOD " + f_pc(100.0 * insideD / btN))
+        if ds.get(META + 3) < 500
+            f_row(14, "Note", "TradingView only returned " + str.tostring(ds.get(META + 3), "#") + " days of " + ltf + "m history", color.orange)
