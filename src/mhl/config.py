@@ -22,6 +22,7 @@ class Config:
     end_hour: int = 17                # HOD/LOD window: 00:00 -> end_hour
     checkpoint_hours: tuple[int, ...] = (0, 2, 4, 6, 8, 10, 12, 14, 16)
     london_start_hour: int = 2
+    midnight_tolerance_min: int = 15  # thin pre-2016 nights: use first trade within this many minutes
     drop_half_days: bool = True
 
     # --- contract

@@ -130,7 +130,8 @@ def build_days(df_ny: pd.DataFrame, cfg: Config) -> pd.DataFrame:
     for gi in groups:
         d = uniq[codes[gi[0]]]
         mm = w_min[gi]
-        if mm[0] > 1:  # no bar at 00:00 -> not a valid midnight day
+        # midnight open = first trade at/after 00:00 (no trade in the 00:00 minute on thin nights)
+        if mm[0] > cfg.midnight_tolerance_min:
             continue
         h, l, o, c = H[gi], L[gi], O[gi], C[gi]
         mo = o[0]
@@ -167,6 +168,8 @@ def build_days(df_ny: pd.DataFrame, cfg: Config) -> pd.DataFrame:
                         f"lonhi_{hh}": lhi, f"lonlo_{hh}": llo})
         rows.append(row)
     days = pd.DataFrame(rows).set_index("date").sort_index()
-    days["half_day"] = days["last_min"] < end_min - 30
+    # early close = last trade before 15:00 (holidays close ~13:00). Pre-2013 regular sessions
+    # ended at 16:15 ET, so a 16:14 last bar is a normal full day, not a half day.
+    days["half_day"] = days["last_min"] < 15 * 60
     days["hod_first"] = days["hod_min"] < days["lod_min"]
     return days
